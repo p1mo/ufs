@@ -1,8 +1,8 @@
 [package]
 name = "ufs"
-version = "0.1.8"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.93"
 description = "Embed a directory or walk it at runtime, with optional compression and zip/tar/7z reading."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/p1mo/ufs"
@@ -11,19 +11,75 @@ keywords = ["include", "embed", "dir", "static", "compression"]
 categories = ["filesystem", "compression", "development-tools"]
 authors = ["p1mo <101986259+p1mo@users.noreply.github.com>"]
 
+[features]
+default = ["parallel", "archives", "compression-ulz1"]
+parallel = ["dep:rayon"]
+archives = ["archive-zip", "archive-tar", "archive-7z"]
+archive-zip = ["ufs-base/zip", "ufs-macros/archive-zip"]
+archive-tar = ["ufs-base/tar", "ufs-macros/archive-tar"]
+archive-7z = ["ufs-base/sevenz", "ufs-macros/archive-7z"]
+archive-tar-bz2 = ["archive-tar", "ufs-base/tar-bz2", "ufs-macros/archive-tar-bz2"]
+archive-tar-zst = ["archive-tar", "ufs-base/tar-zst", "ufs-macros/archive-tar-zst"]
+archive-cpio = ["ufs-base/cpio", "ufs-macros/archive-cpio"]
+archive-iso = ["ufs-base/iso", "ufs-macros/archive-iso"]
+archive-xar = ["ufs-base/xar", "ufs-macros/archive-xar"]
+archive-udf = ["ufs-base/udf", "ufs-macros/archive-udf"]
+archive-rar = ["ufs-base/rar", "ufs-macros/archive-rar"]
+compression-ulz1 = ["ufs-base/compress-ulz1", "ufs-macros/compression-ulz1"]
+compression-lz4 = ["ufs-base/compress-lz4", "ufs-macros/compression-lz4"]
+compression-zstd = ["ufs-base/compress-zstd", "ufs-macros/compression-zstd"]
+compression-brotli = ["ufs-base/compress-brotli", "ufs-macros/compression-brotli"]
+compression-deflate = ["ufs-base/compress-deflate", "ufs-macros/compression-deflate"]
+async = ["dep:futures-core"]
+tokio = ["async", "dep:tokio", "dep:futures-util", "dep:futures-channel"]
+smol = ["async", "dep:smol", "dep:futures-util", "dep:futures-channel", "dep:futures-io"]
+mmap = ["dep:memmap2"]
+remote = ["tokio", "dep:opendal", "opendal/services-memory"]
+remote-http = ["remote", "opendal/services-http", "opendal/http-transport-reqwest"]
+remote-sftp = ["remote", "opendal/services-sftp"]
+remote-ftp = ["remote", "opendal/services-ftp"]
+remote-webdav = ["remote", "opendal/services-webdav", "opendal/http-transport-reqwest"]
+remote-s3 = ["remote", "opendal/services-s3", "opendal/http-transport-reqwest"]
+remote-gcs = ["remote", "opendal/services-gcs", "opendal/http-transport-reqwest"]
+remote-azure = ["remote", "opendal/services-azblob", "opendal/http-transport-reqwest"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
-ufs-macros = { version = "0.1.6", path = "ufs-macros" }
-flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-lzma-rs = "0.3.0"
-sevenz-rust2 = { version = "0.25.0", features = ["compress"] }
-tar = "0.4.46"
-zip = "9.8.2"
-rayon = "1.12.0"
+ufs-macros = { version = "0.2.0", path = "ufs-macros", default-features = false }
+ufs-base = { version = "0.2.0", path = "ufs-base", default-features = false }
+rayon = { version = "1.12.0", optional = true }
+futures-core = { version = "0.3", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro", "sink"], optional = true }
+futures-channel = { version = "0.3", default-features = false, features = ["std", "sink"], optional = true }
+futures-io = { version = "0.3", default-features = false, optional = true }
+smol = { version = "2", optional = true }
+tokio = { version = "1", default-features = false, features = ["fs", "rt", "sync", "io-util", "macros", "time"], optional = true }
+memmap2 = { version = "0.9", optional = true }
+opendal = { version = "0.60.0", default-features = false, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [workspace]
-members = [".", "ufs-macros"]
-resolver = "2"
+members = [".", "ufs-base", "ufs-macros"]
+resolver = "3"
 
 [[example]]
 name = "basic"
 path = "examples/basic.rs"
+required-features = ["compression-ulz1", "archive-zip"]
+
+[[example]]
+name = "archives"
+path = "examples/archives.rs"
+required-features = ["archive-zip", "archive-tar"]
+
+[dev-dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4.46", default-features = false }
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
+futures-core = "0.3"

@@ -1,8 +1,8 @@
 [package]
 name = "ufs-macros"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.93"
 description = "Procedural macro for ufs::bind_dir."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/p1mo/ufs"
@@ -14,9 +14,34 @@ authors = ["p1mo <101986259+p1mo@users.noreply.github.com>"]
 [lib]
 proc-macro = true
 
+[features]
+default = [
+    "archive-zip",
+    "archive-tar",
+    "archive-7z",
+    "archive-tar-bz2",
+    "archive-tar-zst",
+    "compression-ulz1",
+    "compression-lz4",
+    "compression-zstd",
+    "compression-brotli",
+    "compression-deflate",
+]
+archive-zip = ["ufs-base/zip"]
+archive-tar = ["ufs-base/tar"]
+archive-7z = ["ufs-base/sevenz"]
+archive-tar-bz2 = ["ufs-base/tar-bz2"]
+archive-tar-zst = ["ufs-base/tar-zst"]
+archive-cpio = ["ufs-base/cpio"]
+archive-iso = ["ufs-base/iso"]
+archive-xar = ["ufs-base/xar"]
+archive-udf = ["ufs-base/udf"]
+archive-rar = ["ufs-base/rar"]
+compression-ulz1 = ["ufs-base/compress-ulz1"]
+compression-lz4 = ["ufs-base/compress-lz4"]
+compression-zstd = ["ufs-base/compress-zstd"]
+compression-brotli = ["ufs-base/compress-brotli"]
+compression-deflate = ["ufs-base/compress-deflate"]
+
 [dependencies]
-flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-lzma-rs = "0.3.0"
-sevenz-rust2 = { version = "0.25.0", features = ["compress"] }
-tar = "0.4.46"
-zip = "9.8.2"
+ufs-base = { version = "0.2.0", path = "../ufs-base", default-features = false }

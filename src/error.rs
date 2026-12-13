@@ -17,8 +17,19 @@ pub enum Error {
     Decompress(&'static str),
     /// A path was a symlink, escaped its root, or was not a regular file.
     InvalidPath(String),
-    /// A file-count or file-size safety limit was hit.
+    /// A file-count or nesting safety limit was hit.
     Limit(&'static str),
+    /// A byte cap was hit.
+    ///
+    /// `what` names the object and `limit` is the configured cap in bytes.
+    TooLarge {
+        /// What exceeded the cap, for example `"file"` or `"remote object"`.
+        what: &'static str,
+        /// The configured limit, in bytes.
+        limit: u64,
+    },
+    /// An include or exclude glob could not be compiled.
+    Pattern(String),
     /// An archive was not a supported format, escaped its root, or was corrupt.
     Archive(String),
 }
@@ -35,6 +46,10 @@ impl fmt::Display for Error {
             Error::Decompress(msg) => write!(f, "decompress failed: {msg}"),
             Error::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
             Error::Limit(msg) => write!(f, "{msg}"),
+            Error::TooLarge { what, limit } => {
+                write!(f, "{what} exceeds the {limit} byte limit")
+            }
+            Error::Pattern(msg) => write!(f, "invalid pattern: {msg}"),
             Error::Archive(msg) => write!(f, "archive: {msg}"),
         }
     }

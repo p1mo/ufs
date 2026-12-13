@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = entry.content()?;
             println!(
                 "{label}: {} ({} bytes, compressed={})",
-                entry.path.display(),
+                entry.path().display(),
                 bytes.len(),
                 entry.is_compressed()
             );

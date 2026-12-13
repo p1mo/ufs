@@ -2,5 +2,8 @@
 test:
 	cargo test --workspace --all-targets
 
-example:
+archives:
+	cargo run --example archives
+
+basic:
 	cargo run --example basic

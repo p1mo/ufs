@@ -1,4 +1,5 @@
-//! ULZ1, a small LZ77 codec. The proc-macro crate includes this file directly.
+//! ULZ1, a small LZ77 codec. The parent module owns the public types and the
+//! multi-algorithm dispatcher; this file only writes and reads `ULZ1` blobs.
 //!
 //! ```text
 //! b"ULZ1" | raw_len:u32le | tokens
@@ -11,8 +12,7 @@
 //! byte at a time. Longer matches are copied as a block. Both paths produce
 //! the same bytes.
 
-/// Largest payload `decompress` will allocate.
-pub const MAX_UNCOMPRESSED: usize = 64 * 1024 * 1024;
+use super::{Level, MAX_UNCOMPRESSED};
 
 const MAGIC: &[u8; 4] = b"ULZ1";
 const MIN_MATCH: usize = 4;
@@ -20,39 +20,15 @@ const MAX_MATCH: usize = 131;
 const MAX_DISTANCE: usize = 65_535;
 const MAX_LITERAL: usize = 128;
 
-/// How hard [`compress_with`] searches for matches.
-///
-/// Every level writes the same ULZ1 stream. [`decompress`] does not take a
-/// level. `Entry::content` decompresses automatically.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    /// First hash-chain hit only.
-    Fast,
-    /// Default effort. `compress = true` selects this.
-    Balanced,
-    /// Longer hash-chain search.
-    Max,
-}
-
-impl Level {
-    fn chain_limit(self) -> usize {
-        match self {
-            Level::Fast => 1,
-            Level::Balanced => 32,
-            Level::Max => 256,
-        }
-    }
-}
-
 /// Compress `input` with [`Level::Balanced`].
 ///
 /// Returns an error when `input` is larger than [`MAX_UNCOMPRESSED`].
-pub fn compress(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub(super) fn compress(input: &[u8]) -> Result<Vec<u8>, &'static str> {
     compress_with(input, Level::Balanced)
 }
 
 /// Compress `input` at `level` into a self-delimiting ULZ1 blob.
-pub fn compress_with(input: &[u8], level: Level) -> Result<Vec<u8>, &'static str> {
+pub(super) fn compress_with(input: &[u8], level: Level) -> Result<Vec<u8>, &'static str> {
     if input.len() > MAX_UNCOMPRESSED {
         return Err("input exceeds compression limit");
     }
@@ -100,9 +76,28 @@ pub fn compress_with(input: &[u8], level: Level) -> Result<Vec<u8>, &'static str
 ///
 /// Refuses to allocate more than [`MAX_UNCOMPRESSED`] bytes, and returns an
 /// error instead of panicking on a truncated or inconsistent stream.
-#[allow(dead_code)] // the proc-macro crate compresses and does not decode
-pub fn decompress(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub(super) fn decompress(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    decode(input, payload_len(input)?)
+}
+
+/// Like [`decompress`], but refuses a blob whose header declares more than
+/// `max_output` bytes, before allocating anything.
+///
+/// The parent dispatcher does this check itself; the function stays for the
+/// ULZ1 unit tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn decompress_with_limit(
+    input: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, &'static str> {
     let raw_len = payload_len(input)?;
+    if raw_len > max_output {
+        return Err("declared size exceeds the output limit");
+    }
+    decode(input, raw_len)
+}
+
+fn decode(input: &[u8], raw_len: usize) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
     out.try_reserve(raw_len).map_err(|_| "out of memory")?;
     let mut i = 8;
@@ -142,7 +137,7 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 /// Declared uncompressed length, without allocating the payload.
-pub(crate) fn payload_len(input: &[u8]) -> Result<usize, &'static str> {
+pub(super) fn payload_len(input: &[u8]) -> Result<usize, &'static str> {
     if input.len() < 8 || input.get(..4) != Some(MAGIC) {
         return Err("not ULZ1");
     }
@@ -178,7 +173,7 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, n: usize) {
 ///
 /// One buffer runs on the calling thread. More than one buffer is split across
 /// `available_parallelism` workers. Every blob still decodes with [`decompress`].
-pub fn compress_many(inputs: &[&[u8]], level: Level) -> Result<Vec<Vec<u8>>, &'static str> {
+pub(super) fn compress_many(inputs: &[&[u8]], level: Level) -> Result<Vec<Vec<u8>>, &'static str> {
     let n = inputs.len();
     if n == 0 {
         return Ok(Vec::new());
@@ -209,7 +204,7 @@ pub fn compress_many(inputs: &[&[u8]], level: Level) -> Result<Vec<Vec<u8>>, &'s
         }
         let mut out = Vec::with_capacity(n);
         for handle in handles {
-            out.extend(handle.join().expect("compress panicked")?);
+            out.extend(handle.join().map_err(|_| "compressor thread panicked")??);
         }
         Ok(out)
     })
@@ -409,5 +404,101 @@ mod tests {
         blob.extend_from_slice(&0u32.to_le_bytes());
         blob.push(0);
         assert!(decompress(&blob).is_err());
+    }
+
+    #[test]
+    fn decompress_with_limit_checks_the_declared_size_first() {
+        let data = vec![b'a'; 1000];
+        let blob = compress(&data).unwrap();
+        assert_eq!(decompress_with_limit(&blob, 1000).unwrap(), data);
+        assert_eq!(
+            decompress_with_limit(&blob, 999).unwrap_err(),
+            "declared size exceeds the output limit"
+        );
+        // A tiny blob whose header claims the maximum must not allocate it.
+        let mut lying = blob[..8].to_vec();
+        lying[4..8].copy_from_slice(&(MAX_UNCOMPRESSED as u32).to_le_bytes());
+        assert_eq!(
+            decompress_with_limit(&lying, 10).unwrap_err(),
+            "declared size exceeds the output limit"
+        );
+        assert!(decompress_with_limit(&[], 10).is_err());
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Mostly repetitive data, so matches of every length and distance occur.
+        fn compressible() -> impl Strategy<Value = Vec<u8>> {
+            proptest::collection::vec(
+                prop_oneof![
+                    proptest::collection::vec(any::<u8>(), 1..8),
+                    (any::<u8>(), 1usize..300).prop_map(|(byte, n)| vec![byte; n]),
+                ],
+                0..60,
+            )
+            .prop_map(|chunks| chunks.concat())
+        }
+
+        proptest! {
+            #[test]
+            fn round_trip_for_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..4096)) {
+                for level in [Level::Fast, Level::Balanced, Level::Max] {
+                    let packed = compress_with(&data, level).unwrap();
+                    prop_assert_eq!(decompress(&packed).unwrap(), data.clone());
+                }
+            }
+
+            #[test]
+            fn round_trip_for_repetitive_bytes(data in compressible()) {
+                for level in [Level::Fast, Level::Balanced, Level::Max] {
+                    let packed = compress_with(&data, level).unwrap();
+                    prop_assert_eq!(decompress(&packed).unwrap(), data.clone());
+                }
+            }
+
+            /// Hostile input may be rejected but must never panic or allocate past the limit.
+            #[test]
+            fn decompress_never_panics_on_arbitrary_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+                let _ = decompress(&bytes);
+                if let Ok(out) = decompress_with_limit(&bytes, 1024) {
+                    prop_assert!(out.len() <= 1024);
+                }
+            }
+
+            /// Bit flips, truncation and appended junk on a valid blob.
+            #[test]
+            fn decompress_never_panics_on_corrupted_blobs(
+                data in compressible(),
+                flips in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..6),
+                cut in proptest::option::of(any::<prop::sample::Index>()),
+                junk in proptest::collection::vec(any::<u8>(), 0..8),
+            ) {
+                let mut blob = compress(&data).unwrap();
+                for (index, byte) in flips {
+                    if !blob.is_empty() {
+                        let at = index.index(blob.len());
+                        blob[at] ^= byte;
+                    }
+                }
+                if let Some(cut) = cut
+                    && !blob.is_empty()
+                {
+                    blob.truncate(cut.index(blob.len()));
+                }
+                blob.extend_from_slice(&junk);
+                let _ = decompress(&blob);
+                if let Ok(out) = decompress_with_limit(&blob, 1 << 16) {
+                    prop_assert!(out.len() <= 1 << 16);
+                }
+            }
+
+            #[test]
+            fn payload_len_matches_the_decoded_length(data in compressible()) {
+                let packed = compress(&data).unwrap();
+                prop_assert_eq!(payload_len(&packed).unwrap(), data.len());
+            }
+        }
     }
 }
