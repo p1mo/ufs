@@ -10,10 +10,6 @@
 
 </div>
 
-`ufs` gives embedded assets, files on disk, archive members, owned buffers, and remote objects a shared interface. Embed a directory into your executable at compile time with `bind_dir!`, or discover files at runtime with `Statics`. Both produce a `UFS` collection of `Entry` values that can be read, streamed, filtered, processed in parallel, and optionally expanded from archives.
-
-The crate is designed for applications that need a consistent way to work with files without maintaining separate code paths for embedded and filesystem-backed data.
-
 ## Features
 
 - **Compile-time embedding:** `bind_dir!` discovers files while compiling and embeds their contents into the executable.
