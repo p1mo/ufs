@@ -10,59 +10,72 @@
 
 </div>
 
-Embed a directory into a Rust binary at compile time, or walk a directory on disk at runtime. Both sources use the same `UFS` collection and `Entry` interface, with optional ULZ1 compression and archive expansion.
+`ufs` gives embedded assets, files on disk, archive members, owned buffers, and remote objects a shared interface. Embed a directory into your executable at compile time with `bind_dir!`, or discover files at runtime with `Statics`. Both produce a `UFS` collection of `Entry` values that can be read, streamed, filtered, processed in parallel, and optionally expanded from archives.
+
+The crate is designed for applications that need a consistent way to work with files without maintaining separate code paths for embedded and filesystem-backed data.
 
 ## Features
 
-- **Compile-time directory embedding:** `bind_dir!` discovers files while compiling and emits references to their contents with `include_bytes!`.
-- **Runtime directory walking:** `Statics` provides lazy iteration or collection of files from a real directory.
-- **One collection type:** embedded files, disk files, archive members, static byte slices, and owned buffers are represented by `UFS` and `Entry`.
-- **Optional ULZ1 compression:** select `fast`, `balanced`, or `max` when embedding; `Entry::content()` transparently decompresses entries.
-- **Archive support:** inspect or expand ZIP, TAR, TAR.GZ, TAR.XZ, and 7z files, including nested archives.
-- **Bounded and defensive reads:** directory traversal skips symlinks, archive paths are sanitized, and file and expansion limits are enforced.
-- **Parallel workflows:** use Rayon-backed parallel iteration over `UFS`; directory collection, batch reads, and archive expansion also use Rayon internally.
+- **Compile-time embedding:** `bind_dir!` discovers files while compiling and embeds their contents into the executable.
+- **Runtime directory walking:** lazily walk a directory or collect its files into a `UFS` collection.
+- **One file interface:** work with embedded entries, disk entries, archive members, static byte slices, and owned buffers through `Entry`.
+- **Configurable compression:** ULZ1 is enabled by default; LZ4, Zstandard, Brotli, and Deflate are available through optional features.
+- **Archive expansion:** inspect and expand ZIP, TAR, TAR.GZ, TAR.XZ, 7z, and additional opt-in formats, including nested archives.
+- **Filtering and limits:** include/exclude globs, hidden-file handling, symlink policy, file-count limits, depth limits, and bounded reads.
+- **Parallel processing:** use Rayon-backed directory collection, batch reads, archive expansion, and parallel iterators.
+- **Async access:** optional Tokio and smol support for asynchronous reads and directory streams.
+- **Remote sources:** optional OpenDAL-backed, read-only access to supported remote storage services.
+- **Streaming and memory mapping:** read large files through readers, or map disk-backed entries when the `mmap` feature is enabled.
 
 ## Requirements
 
-- Rust 1.85 or newer.
-
-The crate uses Rust 2024 edition. The `ufs` package manifest declares `rust-version = "1.85"`.
+- Rust 1.93 or newer.
+- Rust 2024 edition.
 
 ## Installation
 
-Add `ufs` to the consuming crate's `Cargo.toml`:
+Add `ufs` to your application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-ufs = "0.1"
+ufs = "0.2"
 ```
 
-The `bind_dir!` macro is re-exported by `ufs`; applications do not need to depend on `ufs-macros` directly. Rayon is an internal dependency for the library. To use the public parallel-iterator interface (`par_iter()` or `into_par_iter()`), add `rayon` as a direct dependency and import its prelude, as shown in [Parallel processing](#parallel-processing).
+To use a smaller build, disable default features and enable only what you need:
+
+```toml
+[dependencies]
+ufs = { version = "0.2", default-features = false }
+```
+
+See [Feature flags](#feature-flags) for the available options.
 
 ## Quick start: embed a directory
 
-`bind_dir!` embeds all regular files below a directory. Its path is resolved relative to the consuming crate's `CARGO_MANIFEST_DIR` by default.
+`bind_dir!` embeds regular files below a directory during compilation. By default, the path is resolved relative to the consuming crate's `CARGO_MANIFEST_DIR`.
 
 ```rust
 use ufs::bind_dir;
 
-fn main() -> Result<(), ufs::Error> {
-    let assets = bind_dir!("examples/files", compress = true);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let assets = bind_dir!("assets");
 
-    let demo = assets.get("demo.txt").expect("demo.txt is embedded");
-    let contents = demo.content()?;
+    let logo = assets
+        .get("images/logo.svg")
+        .expect("logo.svg is embedded");
 
-    assert!(contents.starts_with(b"Lorem ipsum"));
-    println!("{} bytes", contents.len());
+    let bytes = logo.content()?;
+    println!("{} bytes", bytes.len());
+
     Ok(())
 }
 ```
 
-The example path above exists in this repository. In an application, replace it with a directory inside that application's crate. Embedding happens during compilation; the original files do not need to be present at runtime.
+The original asset files do not need to be present when the application runs. Their contents are compiled into the binary. The example path must exist in the consuming crate when it is compiled.
 
 ## Embedding options
 
-Only the directory path is required. Every named option is optional and may appear after the path:
+The directory path is the only required argument. All named options are optional and can be combined:
 
 ```rust
 use ufs::bind_dir;
@@ -70,414 +83,540 @@ use ufs::bind_dir;
 let assets = bind_dir!(
     "assets",
     root = true,
-    compress = fast,
+    include = ["**/*.svg", "**/*.png"],
+    exclude = ["**/draft/**"],
+    hidden = false,
+    compress = balanced,
     archives = true,
     archive_entry = true,
+    max_files = 20_000,
+    max_total = 128MiB,
 );
 ```
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `read` | `true` | Embed file contents. With `false`, entries retain their path and size but `content()` returns `Error::MissingContent`. |
-| `root` | `false` | Prefix each embedded path with the embedded directory's own name. For example, `assets/logo.svg` instead of `logo.svg`. |
-| `absolute` | `false` | Treat the supplied path as absolute. When enabled, the path must actually be absolute. Otherwise, it is joined to `CARGO_MANIFEST_DIR`. |
-| `compress` | `false` | Compress embedded contents using ULZ1. Accepted values are listed below. Requires `read = true`. |
-| `archives` | `false` | Expand supported archives into entries at compile time. Requires `read = true`. |
-| `archive_entry` | `true` | When `archives = true`, keep the archive file as an entry alongside its members. |
+| `read` | `true` | Embed file contents. When `false`, only the path and size are stored; `Entry::content()` returns `Error::MissingContent`. |
+| `root` | `false` | Prefix stored paths with the selected directory's name. For example, `assets/logo.svg` instead of `logo.svg`. |
+| `absolute` | `false` | Interpret the supplied path as an absolute path. When enabled, the path must be absolute. Otherwise, it is joined to `CARGO_MANIFEST_DIR`. |
+| `include` | All files | Include only files matching one or more glob patterns, such as `**/*.png`. |
+| `exclude` | None | Exclude files matching one or more glob patterns. Exclusions take precedence over inclusions. |
+| `hidden` | `true` | Keep files and directories whose names start with `.`. Set to `false` to skip them. |
+| `follow_symlinks` | `false` | Follow symlinks and embed their resolved targets. Symlink cycles are rejected. |
+| `compress` | `false` | Compress embedded contents. Accepts `fast`, `balanced`, `max`, or `false`. Requires `read = true`. |
+| `algorithm` | ULZ1 when compression is enabled | Select `ulz1`, `lz4`, `zstd`, `brotli`, or `deflate`. The matching compression feature must be enabled. Setting an algorithm without `compress` enables balanced compression. |
+| `skip_compressed` | `true` | Avoid recompressing common already-compressed formats, such as PNG, JPEG, MP3, and ZIP files. |
+| `archives` | `false` | Expand supported archives into entries during macro expansion. Requires `read = true` and the relevant archive feature. |
+| `archive_entry` | `true` | When `archives = true`, keep the original archive entry alongside its members. |
+| `max_files` | `100_000` | Maximum number of embedded files, including expanded archive members. |
+| `max_depth` | `64` | Maximum directory nesting depth below the selected directory. |
+| `max_total` | `256 MiB` | Maximum total amount of source data embedded. |
+| `max_file_size` | `64 MiB` | Maximum size of an individual file or archive member. Compression payload limits also apply. |
+| `archive_max_files` | `100_000` | Maximum number of members produced by one archive expansion. |
+| `archive_max_member` | `64 MiB` | Maximum uncompressed size of one archive member. |
+| `archive_max_total` | `256 MiB` | Maximum total uncompressed size produced by one archive expansion. |
+| `archive_depth` | `8` | Maximum nesting depth when expanding archives inside archives. `0` allows nesting up to the crate's hard ceiling. |
+| `archive_max_decoder_memory` | `256 MiB` | Maximum decoder memory permitted for formats such as 7z. |
 
-`compress` accepts these values (bare identifiers or string values where shown):
+### Compression levels
+
+`compress` controls the encoder's search effort. The selected algorithm determines the payload format.
 
 | Value | Meaning |
 | --- | --- |
 | `false`, `off`, `none` | Do not compress. |
-| `true`, `balanced`, `default` | Balanced compression effort. `true` is the default compression level. |
-| `fast`, `min` | Search less for matches. |
-| `max`, `best`, `high` | Search more extensively for matches. |
+| `true`, `balanced`, `default` | Balanced compression effort. |
+| `fast`, `min` | Favor faster compression. |
+| `max`, `best`, `high` | Spend more effort searching for smaller output. |
 
-For example:
+Examples:
 
 ```rust
 let plain = bind_dir!("assets", compress = false);
+let quick = bind_dir!("assets", compress = fast);
 let balanced = bind_dir!("assets", compress = true);
-let smaller = bind_dir!("assets", compress = "max");
-let names_only = bind_dir!("assets", read = false);
-let rooted = bind_dir!("assets", root = true);
+let smaller = bind_dir!("assets", compress = max);
+
+// Requires the `compression-zstd` feature.
+let zstd_assets = bind_dir!("assets", algorithm = zstd);
 ```
 
-`Entry::content()` returns the original, uncompressed bytes regardless of the selected compression level. The level controls the encoder's search effort, not the decoder format.
+`Entry::content()` transparently decodes compressed entries and returns the original bytes. Applications do not need to know which supported algorithm was used for an entry.
 
-### Embedded path and traversal rules
+### Numeric option values
 
-- Symlinks are skipped.
-- The filesystem root and the Cargo target directory cannot be embedded.
-- The crate root itself is refused unless `absolute = true` is used.
+Size and count options accept integer values, arithmetic products, and binary size suffixes:
+
+```rust
+let assets = bind_dir!(
+    "assets",
+    max_files = 10_000,
+    max_total = 64 * 1024 * 1024,
+    max_file_size = 16MiB,
+    archive_max_total = "512MiB",
+);
+```
+
+Supported suffixes are `KiB`, `MiB`, and `GiB`. Quoted values are also accepted. Values are validated during macro expansion; byte limits cannot exceed 1 TiB.
+
+### Path and traversal rules
+
 - The default path is relative to `CARGO_MANIFEST_DIR`; `..` path components are allowed.
-- `root = true` adds the selected directory's final name to each stored path.
-- Embedded paths use `/` separators and are sorted by stored path during macro expansion.
-
-Compile-time embedding is limited to 100,000 files, 64 MiB per file, and 256 MiB total embedded input. Directory nesting is limited to 64 levels.
+- `absolute = true` requires an absolute path.
+- The filesystem root and Cargo's target directory cannot be embedded.
+- The crate root itself is refused unless `absolute = true` is used.
+- Symlinks are skipped by default. When `follow_symlinks = true`, targets are resolved while embedding.
+- Stored embedded paths use `/` separators and are sorted by path.
+- Directory traversal is bounded by the configured file-count and depth limits.
 
 ## Runtime directory walking
 
-Use `Statics` to inspect files that exist on disk when the program runs. The root must be an existing real directory, not a symlink.
+Use `Statics` when files should be discovered from the filesystem while the program runs. The root must be an existing real directory, not a symlink.
 
 ```rust
-use ufs::{Error, Statics};
+use ufs::Statics;
 
-fn main() -> Result<(), Error> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/files");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 
-    for item in Statics::new(root).walk()? {
+    let walker = Statics::new(root)
+        .include(["**/*.svg", "**/*.png"])
+        .exclude(["**/draft/**"])
+        .hidden(false)
+        .max_files(20_000)
+        .max_depth(32);
+
+    for item in walker.walk()? {
         let entry = item?;
-        let bytes = entry.content()?;
-        println!("{} — {} bytes", entry.path.display(), bytes.len());
+        println!("{} — {} bytes", entry.path().display(), entry.size());
     }
 
     Ok(())
 }
 ```
 
-`Statics::walk()` returns a lazy depth-first `Walker`. Each iterator item is a `Result<Entry, Error>`, so a filesystem error is reported as an item rather than causing a panic. Directories are not returned as entries.
+`Statics::walk()` returns a lazy depth-first `Walker`. Each item is a `Result<Entry, Error>`, so filesystem errors can be handled as they are encountered. Directories are not returned as entries.
 
-For a collected, sorted result, use `Statics::files()` or `UFS::statics()`:
+For a collected result, use `files()` or `load()`:
 
 ```rust
-use ufs::{Error, UFS};
+use ufs::{Statics, UFS};
 
-fn main() -> Result<(), Error> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/files");
-    let files: UFS = UFS::statics(root)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 
-    for entry in &files {
-        println!("{} ({} bytes)", entry.path.display(), entry.size);
-    }
+    // A sorted Vec<Entry>.
+    let entries = Statics::new(root).files()?;
+
+    // The same directory represented as a UFS collection.
+    let files: UFS = Statics::new(root).load()?;
+
+    // Convenience constructor for the same operation.
+    let also_files = UFS::statics(root)?;
+
+    println!("{} entries", entries.len());
+    println!("{} entries", files.len());
+    println!("{} entries", also_files.len());
     Ok(())
 }
 ```
 
-Runtime disk entries have absolute paths. `Statics::files()` and `UFS::statics()` return entries sorted by absolute path. For ordinary directory collection, `Statics::files()` uses Rayon to process multiple top-level subdirectories in parallel. `Statics::walk()` remains a lazy, depth-first iterator. When archive expansion is enabled, `files()` uses that lazy walker so archive and filesystem failures can be returned as individual iterator results. The plain runtime walk does not expand archives unless archive expansion is explicitly enabled.
+`Statics::files()` and `UFS::statics()` return entries sorted by their stored paths. Ordinary collection can process multiple top-level directories in parallel when the `parallel` feature is enabled. The lazy `walk()` API remains depth-first.
+
+### Runtime walker options
+
+`Statics` exposes configuration methods for:
+
+| Method | Description |
+| --- | --- |
+| `include(patterns)` | Keep only relative paths matching the supplied glob patterns. |
+| `exclude(patterns)` | Skip matching paths. Exclusions take precedence over inclusions. |
+| `hidden(keep)` | Keep or skip dot-files and dot-directories. Defaults to `true`. |
+| `follow_symlinks(follow)` | Follow symlinks when enabled. The default is to skip them; cycles are errors. |
+| `max_files(count)` | Set the maximum number of returned entries, including archive members. |
+| `max_depth(depth)` | Set the maximum directory nesting depth. |
+| `max_read(bytes)` | Set the maximum size accepted by `Entry::content()` for files from this walk. |
+| `archives(enabled)` | Expand supported archives while walking. |
+| `archive_entry(keep)` | Keep each archive file as an entry alongside its expanded members. |
+| `limits(limits)` | Supply explicit archive-expansion limits through `ufs::Limits`. |
+
+Archive expansion is disabled for runtime walks unless `archives(true)` is selected. Runtime reads have a default per-file limit of 512 MiB; use `max_read` to choose a lower or higher limit for a particular walk.
+
+## Working with `UFS` and `Entry`
+
+`UFS` is the common collection type. It can contain entries from compile-time embedding, runtime directory walks, static byte slices, owned buffers, and expanded archives.
+
+```rust
+use ufs::{UFS, bind_dir};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let embedded: UFS = bind_dir!("assets");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+    let on_disk: UFS = UFS::statics(root)?;
+    let note: UFS = UFS::embedded("note.txt", b"hello");
+    let generated: UFS = UFS::bytes("generated.json", br#"{"ready":true}"#.to_vec());
+
+    let mut all = UFS::new();
+    all.append(embedded);
+    all.append(on_disk);
+    all.append(note);
+    all.append(generated);
+
+    for entry in &all {
+        println!("{}: {} bytes", entry.path().display(), entry.content()?.len());
+    }
+
+    Ok(())
+}
+```
+
+### `UFS` collection methods
+
+| Method | Description |
+| --- | --- |
+| `UFS::new()` | Create an empty collection. |
+| `UFS::from_entries(entries)` | Build a collection from a `Vec<Entry>`, preserving its order. |
+| `UFS::embedded(path, bytes)` | Create a collection containing one static, uncompressed entry. |
+| `UFS::bytes(path, bytes)` | Create a collection containing one owned byte buffer. |
+| `UFS::archive(path, bytes)` | Keep a static archive entry and expand its members, including supported nested archives. |
+| `UFS::statics(path)` | Walk a runtime directory and collect its files. |
+| `len()` / `is_empty()` | Inspect the number of entries. |
+| `iter()` | Iterate over borrowed entries in collection order. |
+| `get(path)` | Find an entry by its stored path. |
+| `append(other)` | Move the entries from another collection onto the end. |
+| `read_all()` | Read every entry in order. With `parallel`, disk reads and decompression use Rayon. |
+| `expand_archives(keep)` | Expand archive entries in place, optionally retaining each original archive. |
+
+`UFS` implements `Default`, `Clone`, `IntoIterator` for owned and borrowed collections, and `Extend<Entry>`. `get()` uses binary search when the collection is sorted by path and a linear search otherwise.
+
+### `Entry`
+
+An `Entry` represents one file. Its public information is accessed through methods. The public constructors `Entry::embedded()`, `Entry::compressed()`, `Entry::omitted()`, and `Entry::bytes()` create entries backed by static bytes, compressed static bytes, metadata without contents, and an owned buffer respectively:
+
+| Method | Description |
+| --- | --- |
+| `size()` | Uncompressed size in bytes. |
+| `depth()` | Number of parent directories in the stored path. |
+| `path()` | Stored path. Embedded paths are relative; runtime filesystem paths are absolute. |
+| `filename()` | Final path component. |
+| `content()` | Return the file bytes as `Cow<[u8]>`, transparently decoding compressed entries. |
+| `reader()` | Create a `Read` implementation for streaming access. |
+| `metadata()` | Read filesystem metadata. Returns `Error::NotOnDisk` for embedded entries. |
+| `is_local()` | Check whether the entry is backed by the filesystem. |
+| `is_compressed()` | Check whether the entry stores a compressed payload. |
+| `is_absolute()` | Check whether the stored path is absolute. |
+| `is_archive()` | Check whether the entry appears to be a supported archive. |
+| `archive()` | Expand one archive into a `UFS` containing its members. |
+| `with_max_read(bytes)` | Set the maximum size accepted by `content()` for a disk-backed entry. |
+| `algorithm()` | Return the detected compression algorithm for a compressed entry, if available. |
+| `disk_path()` | Return the filesystem path used to read a disk-backed entry. |
+
+Uncompressed embedded bytes and owned buffers are borrowed from the entry. Compressed payloads and disk-backed files return owned buffers because their contents must be decoded or read when requested. An entry created with `read = false` returns `Error::MissingContent` from `content()`.
 
 ## Archives
 
-Supported formats are ZIP, TAR, TAR.GZ (`.tar.gz` and `.tgz`), TAR.XZ (`.tar.xz` and `.txz`), and 7z. Archives are detected from their filename or content, depending on the API used.
+The default `archives` feature enables ZIP, TAR, TAR.GZ, TAR.XZ, and 7z support. Additional formats can be enabled individually; see [Archive feature flags](#feature-flags).
+
+Archive members are exposed as normal `Entry` values. Their stored paths are prefixed with the archive filename, for example `bundle.zip/images/logo.svg`. Nested archives can be expanded subject to the configured depth and size limits.
 
 ### Expand archives while embedding
 
 ```rust
 use ufs::bind_dir;
 
-let files = bind_dir!("examples/archives", archives = true);
-let hello = files
-    .get("pack.zip/hello.txt")
+let files = bind_dir!("assets", archives = true);
+
+let logo = files
+    .get("bundle.zip/images/logo.svg")
     .expect("archive member is embedded");
-assert_eq!(hello.content().unwrap().as_ref(), b"hello-zip");
+let bytes = logo.content()?;
 ```
 
-With the default `archive_entry = true`, the archive file is kept alongside its members. Set `archive_entry = false` to include only the expanded members:
+By default, the archive file is kept alongside its members. Set `archive_entry = false` to include only the expanded members:
 
 ```rust
 let members_only = bind_dir!(
-    "examples/archives",
+    "assets",
     archives = true,
     archive_entry = false,
 );
-assert!(members_only.get("pack.zip").is_none());
-assert!(members_only.get("pack.zip/hello.txt").is_some());
 ```
-
-Archive member paths are prefixed with the archive filename, such as `pack.zip/hello.txt`. Nested archives are expanded up to eight levels.
 
 ### Expand archives at runtime
 
 ```rust
-use ufs::{Error, Statics};
+use ufs::Statics;
 
-fn main() -> Result<(), Error> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/archives");
-    let files = Statics::new(root)
-        .archives(true)
-        .archive_entry(false)
-        .files()?;
-
-    for entry in files {
-        println!("{}", entry.path.display());
-    }
-    Ok(())
-}
+let files = Statics::new("assets")
+    .archives(true)
+    .archive_entry(false)
+    .files()?;
 ```
 
-Alternatively, collect a directory into `UFS` and call `expand_archives`:
+You can also expand archive entries after collecting a directory:
 
 ```rust
-use ufs::{Error, UFS};
+use ufs::UFS;
 
-fn main() -> Result<(), Error> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/archives");
-    let mut files = UFS::statics(root)?;
-    files.expand_archives(true)?; // keep each archive entry as well as its members
-    Ok(())
-}
+let mut files = UFS::statics("assets")?;
+files.expand_archives(true)?; // Keep each archive and its members.
 ```
 
-`Entry::archive()` expands one archive and returns its members; it does not include the top-level archive entry. `UFS::archive()` returns a collection containing both the archive file and its expanded members.
+`Entry::archive()` returns the members of one archive without the top-level archive entry. `UFS::archive()` and `UFS::expand_archives(true)` retain the archive entry as well as its members.
 
-Archive expansion enforces a 64 MiB limit per archive and per member, a 256 MiB total expanded-size limit, a 100,000-member limit, and an eight-level nesting limit. Directory entries and non-regular TAR entries (including symlinks and hard links) are not materialized. Unsafe member paths, including paths containing `..` or NUL, are rejected.
+### Archive safety
 
-## Using one `UFS` type
+Archive member paths are normalized and checked before entries are created. Paths that escape the archive, contain NUL bytes, or use Windows drive prefixes are rejected. Leading slashes are stripped. Symlinks and other non-regular TAR entries are skipped rather than followed. Nested archives are bounded by the configured depth limit and a hard maximum nesting depth.
 
-`UFS` can contain entries from compile-time embedding, runtime walks, static byte slices, owned buffers, and archives. This makes it possible to pass different sources through the same application interfaces.
+## Compression
+
+Compression is optional and selected through Cargo features. ULZ1 is enabled by default; the other algorithms can be enabled independently.
+
+| Algorithm | Cargo feature | Macro value |
+| --- | --- | --- |
+| ULZ1 | `compression-ulz1` | `ulz1` |
+| LZ4 | `compression-lz4` | `lz4` |
+| Zstandard | `compression-zstd` | `zstd` |
+| Brotli | `compression-brotli` | `brotli` |
+| Deflate | `compression-deflate` | `deflate` |
+
+Select the algorithm during embedding with `algorithm = ...`. The matching feature must be enabled. `Entry::content()` detects the stored payload format and decompresses it automatically.
+
+The crate also re-exports compression helpers such as `decompress`, `decompress_with_limit`, `compress_algorithm`, `looks_incompressible`, and `payload_len`. The ULZ1-specific helpers `compress`, `compress_with`, and `compress_many` are available when `compression-ulz1` is enabled.
+
+## Streaming and memory mapping
+
+For files that should not be loaded into a single `Vec`, use `Entry::reader()`:
 
 ```rust
-use ufs::{Error, UFS, bind_dir};
-
-fn main() -> Result<(), Error> {
-    let embedded: UFS = bind_dir!("examples/files");
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/files");
-    let on_disk: UFS = UFS::statics(root)?;
-    let note: UFS = UFS::embedded("note.txt", b"hello");
-    let scratch: UFS = UFS::bytes("scratch.txt", b"owned".to_vec());
-    let archive: UFS = UFS::archive(
-        "pack.zip",
-        include_bytes!("examples/archives/pack.zip"),
-    )?;
-
-    let mut all = UFS::new();
-    all.append(embedded);
-    all.append(on_disk);
-    all.append(note);
-    all.append(scratch);
-    all.append(archive);
-
-    for entry in &all {
-        println!("{}: {} bytes", entry.path.display(), entry.content()?.len());
-    }
-    Ok(())
+fn stream_entry(files: &ufs::UFS) -> Result<u64, Box<dyn std::error::Error>> {
+    let entry = files.get("large-file.bin").expect("file exists");
+    let mut reader = entry.reader()?;
+    let copied = std::io::copy(&mut reader, &mut std::io::sink())?;
+    Ok(copied)
 }
 ```
 
-`UFS::read_all()` retrieves all entries in parallel through Rayon and returns them in collection order. Embedded and owned buffers can be borrowed; disk reads and decompression allocate owned byte buffers.
+Disk-backed readers open the file on demand. Compressed entries are decoded before they are exposed through the reader. The `max_read` limit applies to `content()`; streaming readers let the caller control how much data is read.
 
-## Parallel processing
-
-`UFS` supports Rayon parallel iterators in addition to ordinary sequential iteration. This is useful when a collection contains many entries and the work performed for each entry can run independently.
-
-To call parallel-iterator methods from your application, add Rayon directly to your `Cargo.toml` and import its prelude:
+Enable `mmap` to map a disk-backed entry into memory:
 
 ```toml
 [dependencies]
-ufs = "0.1"
+ufs = { version = "0.2", features = ["mmap"] }
+```
+
+```rust
+let entry = files.get("large-file.bin").expect("file exists");
+let mapping = entry.map()?;
+let bytes: &[u8] = &mapping;
+```
+
+Memory mapping is available only for filesystem-backed entries. The configured read-size limit still applies. As with other memory-mapped files, do not truncate or replace the underlying file while the mapping is in use.
+
+## Async access
+
+Enable either `tokio` or `smol` for runtime-backed asynchronous APIs:
+
+```toml
+[dependencies]
+ufs = { version = "0.2", features = ["tokio"] }
+```
+
+The async API includes:
+
+- `Entry::content_async()` and `Entry::reader_async()` for asynchronous entry reads.
+- `Entry::is_archive_async()` and `Entry::archive_async()` for archive inspection and expansion.
+- `Statics::walk_stream()` for a cancellable stream of directory entries.
+- `Statics::load_async()` for asynchronously collecting a directory.
+- `UFS::read_all_async(concurrency)` for bounded concurrent batch reads.
+- `UFS::expand_archives_async(keep)` for asynchronous archive expansion.
+
+For example, once called from your Tokio or smol runtime:
+
+```rust
+async fn read_entries(files: &ufs::UFS) -> Result<(), ufs::Error> {
+    let contents = files.read_all_async(8).await?;
+
+    for bytes in contents {
+        println!("{} bytes", bytes.len());
+    }
+
+    Ok(())
+}
+```
+
+The `tokio` feature selects Tokio-backed filesystem operations. The `smol` feature uses smol for asynchronous execution. If both are enabled, the Tokio implementation is selected. Add the runtime and any stream utility crates your application uses as direct dependencies.
+
+## Parallel processing
+
+The default `parallel` feature enables Rayon-backed operations. To call the public parallel iterator methods from your application, add Rayon directly and import its prelude:
+
+```toml
+[dependencies]
+ufs = { version = "0.2", features = ["parallel"] }
 rayon = "1.12"
 ```
 
 ```rust
 use rayon::prelude::*;
-use ufs::{Error, UFS};
+use ufs::UFS;
 
-fn main() -> Result<(), Error> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/files");
+fn process(root: &str) -> Result<(), Box<dyn std::error::Error>> {
     let files = UFS::statics(root)?;
 
-    // Process borrowed entries in parallel. Collected results retain entry order.
-    let names: Vec<String> = files
+    let paths: Vec<String> = files
         .par_iter()
-        .map(|entry| entry.path.display().to_string())
+        .map(|entry| entry.path().display().to_string())
         .collect();
 
-    // UFS can also be consumed as a parallel iterator.
-    let filenames: Vec<String> = files
+    let names: Vec<String> = files
         .into_par_iter()
-        .map(|entry| entry.filename)
+        .map(|entry| entry.filename().to_owned())
         .collect();
 
-    println!("{} paths and {} filenames", names.len(), filenames.len());
+    println!("{} paths and {} filenames", paths.len(), names.len());
     Ok(())
 }
 ```
 
 The parallel interfaces are:
 
-- `UFS::par_iter()` yields `&Entry` values and leaves the collection available for later use.
-- `(&ufs).into_par_iter()` also yields borrowed `&Entry` values.
+- `UFS::par_iter()` yields borrowed `&Entry` values without consuming the collection.
+- `(&ufs).into_par_iter()` also yields borrowed entries.
 - `ufs.into_par_iter()` consumes the collection and yields owned `Entry` values.
 
-Rayon's `ParallelIterator` methods, such as `map` and `collect`, are available after importing `rayon::prelude::*`. When collecting from these indexed iterators into an ordered collection such as `Vec`, the result follows the original `UFS` entry order even though work runs concurrently.
+Operations such as ordinary `Statics::files()` collection and `UFS::read_all()` also use Rayon internally when `parallel` is enabled. Ordered collections retain their original entry order.
 
-Several operations use Rayon internally without requiring application-level parallel-iterator code:
+## Remote storage
 
-- `Statics::files()` parallelizes collection across multiple top-level subdirectories when archive expansion is disabled. `Statics::walk()` remains lazy and depth-first.
-- `UFS::read_all()` retrieves entry contents in parallel and returns them in collection order.
-- `UFS::expand_archives()` opens archive entries in parallel while preserving the collection's entry order and each archive's member grouping.
+Enable `remote` support to read remote files through OpenDAL. Provider-specific features select the services available to `Remote::connect()`:
 
-## Public API reference
-
-The items below are re-exported from the `ufs` crate root. The procedural macro implementation entry point `bind_dir_impl` is doc-hidden and is not intended as a consumer API; use `bind_dir!` instead.
-
-### `bind_dir!`
-
-```rust
-bind_dir!($path:literal, /* optional named options */)
+```toml
+[dependencies]
+ufs = { version = "0.2", features = ["remote-s3"] }
 ```
 
-Embeds the regular files below `$path` at compile time. See [Embedding options](#embedding-options) for the supported options, defaults, and limits. The macro expands to a `UFS` value.
-
-### `UFS`
-
-`UFS` is the collection type for entries. It implements `Default`, `Clone`, `IntoIterator` for both owned and borrowed collections, and `Extend<Entry>`.
-
-| Method | Signature | Description |
-| --- | --- | --- |
-| `new` | `UFS::new() -> UFS` | Create an empty collection. |
-| `from_entries` | `UFS::from_entries(entries: Vec<Entry>) -> UFS` | Build a collection, preserving the supplied order. |
-| `embedded` | `UFS::embedded(path: &str, bytes: &'static [u8]) -> UFS` | Create a collection with one static, uncompressed entry. |
-| `entry` | `UFS::entry(path: &str, bytes: &'static [u8]) -> UFS` | Alias for `embedded`. |
-| `bytes` | `UFS::bytes(path: &str, bytes: Vec<u8>) -> UFS` | Create a collection with one owned buffer. |
-| `archive` | `UFS::archive(path: &str, bytes: &'static [u8]) -> Result<UFS, Error>` | Keep one static archive entry and expand its members, including nested archives. |
-| `statics` | `UFS::statics(path: impl AsRef<Path>) -> Result<UFS, Error>` | Collect a runtime directory walk. Ordinary collection uses Rayon for multiple top-level subdirectories; archives remain unopened. |
-| `r#static` | `UFS::r#static(path: impl AsRef<Path>) -> Result<UFS, Error>` | Raw-identifier alias for `statics`. |
-| `len` | `fn len(&self) -> usize` | Return the number of entries. |
-| `is_empty` | `fn is_empty(&self) -> bool` | Check whether the collection has no entries. |
-| `iter` | `fn iter(&self) -> std::slice::Iter<'_, Entry>` | Iterate over borrowed entries in collection order. |
-| `par_iter` | `fn par_iter(&self) -> rayon::slice::Iter<'_, Entry>` | Iterate over borrowed entries in parallel using Rayon. |
-| `get` | `fn get(&self, path: impl AsRef<Path>) -> Option<&Entry>` | Find the first entry whose stored path equals `path`. |
-| `append` | `fn append(&mut self, other: UFS)` | Move entries from `other` onto the end of this collection. |
-| `read_all` | `fn read_all(&self) -> Result<Vec<Cow<'_, [u8]>>, Error>` | Read every entry in order. |
-| `expand_archives` | `fn expand_archives(&mut self, keep: bool) -> Result<(), Error>` | Expand archive entries in place, optionally retaining each archive entry. |
-
-The collection can be iterated directly. It also implements Rayon's `IntoParallelIterator` for both `&UFS` (yielding `&Entry`) and owned `UFS` (yielding `Entry`); see [Parallel processing](#parallel-processing) for the required import and dependency.
+`Remote` is a read-only source. It can read an object, read a byte range, return a streaming reader, inspect metadata, or load a remote directory tree into a local `UFS` collection. Provider configuration is passed as key/value options to `Remote::connect()`.
 
 ```rust
-for entry in &files {
-    println!("{}", entry.path.display());
-}
+use std::time::Duration;
+use ufs::Remote;
 
-for entry in files {
-    println!("{}", entry.filename);
+async fn load_remote_assets() -> Result<(), ufs::Error> {
+    let remote = Remote::connect(
+        "s3",
+        [
+            ("bucket", "my-assets"),
+            ("region", "eu-central-1"),
+        ],
+    )?
+    .prefix("static")
+    .max_files(10_000)
+    .max_total(256 * 1024 * 1024)
+    .timeout(Duration::from_secs(30));
+
+    let assets = remote.load().await?;
+    println!("Loaded {} remote entries", assets.len());
+
+    Ok(())
 }
 ```
 
-### `Entry`
+The example must run inside a Tokio runtime. Supply the credentials and any additional options required by your selected storage provider. `Remote::load()` downloads the selected tree into owned entries; it enforces per-object, file-count, total-size, and timeout limits. `Remote::read()` and `Remote::reader()` can be used when the whole tree should not be loaded at once.
 
-`Entry` represents one file. Its public fields are:
+## Feature flags
 
-| Field | Type | Meaning |
+The default feature set is:
+
+```toml
+default = ["parallel", "archives", "compression-ulz1"]
+```
+
+| Feature | Default | Description |
 | --- | --- | --- |
-| `size` | `u64` | Uncompressed size captured when the entry was discovered or constructed. |
-| `depth` | `usize` | Number of parent directories in its stored path. A top-level file has depth `0`. |
-| `path` | `PathBuf` | Relative for embedded/constructed entries; absolute for runtime disk entries. |
-| `filename` | `String` | Final path component. |
+| `parallel` | Yes | Enable Rayon-backed collection, batch operations, and parallel iterators. |
+| `archives` | Yes | Enable the standard ZIP, TAR, and 7z archive support. |
+| `archive-zip` | Through `archives` | Enable ZIP archive support. |
+| `archive-tar` | Through `archives` | Enable TAR, TAR.GZ, and TAR.XZ support. |
+| `archive-7z` | Through `archives` | Enable 7z archive support. |
+| `archive-tar-bz2` | No | Add TAR.BZ2 support. |
+| `archive-tar-zst` | No | Add TAR.ZST support. |
+| `archive-cpio` | No | Enable CPIO archives. |
+| `archive-iso` | No | Enable ISO images. |
+| `archive-xar` | No | Enable XAR archives. |
+| `archive-udf` | No | Enable UDF images. |
+| `archive-rar` | No | Enable RAR archives. |
+| `compression-ulz1` | Yes | Enable the built-in ULZ1 compression algorithm. |
+| `compression-lz4` | No | Enable LZ4 compression. |
+| `compression-zstd` | No | Enable Zstandard compression. |
+| `compression-brotli` | No | Enable Brotli compression. |
+| `compression-deflate` | No | Enable Deflate compression. |
+| `async` | No | Enable the async stream interface dependency. Enable `tokio` or `smol` for runtime-backed APIs. |
+| `tokio` | No | Enable Tokio-based asynchronous file access and directory streaming. |
+| `smol` | No | Enable smol-based asynchronous access. |
+| `mmap` | No | Enable memory mapping for disk-backed entries. |
+| `remote` | No | Enable the OpenDAL remote source and its base memory service. |
+| `remote-http` | No | Enable HTTP remote storage. |
+| `remote-sftp` | No | Enable SFTP remote storage. |
+| `remote-ftp` | No | Enable FTP remote storage. |
+| `remote-webdav` | No | Enable WebDAV remote storage. |
+| `remote-s3` | No | Enable Amazon S3-compatible storage. |
+| `remote-gcs` | No | Enable Google Cloud Storage. |
+| `remote-azure` | No | Enable Azure Blob Storage. |
 
-Constructors and methods:
+Use `default-features = false` to opt out of the default feature set and explicitly select the capabilities your application needs.
 
-| Method | Signature | Description |
-| --- | --- | --- |
-| `embedded` | `Entry::embedded(relative: &str, bytes: &'static [u8]) -> Entry` | Construct an uncompressed entry backed by static bytes. |
-| `compressed` | `Entry::compressed(relative: &str, raw_size: u64, bytes: &'static [u8]) -> Entry` | Construct an entry backed by a ULZ1 payload and its uncompressed size. |
-| `omitted` | `Entry::omitted(relative: &str, size: u64) -> Entry` | Construct a path-and-size-only entry; reading it returns `Error::MissingContent`. |
-| `bytes` | `Entry::bytes(relative: &str, bytes: Vec<u8>) -> Entry` | Construct an entry backed by an owned byte vector. |
-| `is_archive` | `fn is_archive(&self) -> bool` | Check the name or available payload for a supported archive. |
-| `archive` | `fn archive(&self) -> Result<UFS, Error>` | Expand this entry as an archive; the returned collection contains members, not the archive entry itself. |
-| `is_local` | `fn is_local(&self) -> bool` | Return `true` for entries read from disk. |
-| `is_compressed` | `fn is_compressed(&self) -> bool` | Return `true` for ULZ1-backed entries. |
-| `is_absolute` | `fn is_absolute(&self) -> bool` | Check whether `path` is absolute. |
-| `metadata` | `fn metadata(&self) -> Result<std::fs::Metadata, Error>` | Read filesystem metadata for a disk entry; embedded entries return `Error::NotOnDisk`. |
-| `content` | `fn content(&self) -> Result<Cow<'_, [u8]>, Error>` | Return the file bytes, transparently decompressing ULZ1 data and reading disk-backed files on demand. |
+## Configuration defaults
 
-Uncompressed static and owned bytes are returned as `Cow::Borrowed`. Compressed entries and disk entries return `Cow::Owned`. An omitted entry returns `Error::MissingContent`.
+`bind_dir!` options can also be configured for a package or workspace instead of repeating them at every call site. The configuration is read in this order, from lower to higher precedence:
 
-`MAX_DISK_READ` is also exported from the crate root and is set to `512 * 1024 * 1024` bytes (512 MiB). `Entry::content()` refuses larger disk files.
+1. `[workspace.metadata.ufs]` in the workspace manifest.
+2. `[package.metadata.ufs]` in the package manifest.
+3. Environment variables named `UFS_<OPTION>`, such as `UFS_MAX_TOTAL=64MiB`.
+4. Options written directly in the `bind_dir!` invocation.
 
-### `Statics` and `Walker`
-
-`Statics` describes a directory to inspect at runtime. Its methods are:
-
-| Method | Signature | Description |
-| --- | --- | --- |
-| `new` | `Statics::new(path: impl AsRef<Path>) -> Statics` | Create a walker configuration for `path`. |
-| `archives` | `fn archives(self, enabled: bool) -> Self` | Enable or disable archive expansion during the walk. |
-| `archive_entry` | `fn archive_entry(self, keep: bool) -> Self` | When archive expansion is enabled, choose whether to keep archive entries as well as their members. Defaults to `true`. |
-| `path` | `fn path(&self) -> &Path` | Return the path passed to `new`, before canonicalization. |
-| `walk` | `fn walk(&self) -> Result<Walker, Error>` | Start a lazy depth-first walk. |
-| `load` | `fn load(&self) -> Result<UFS, Error>` | Collect the walk into a `UFS`. |
-| `files` | `fn files(&self) -> Result<Vec<Entry>, Error>` | Collect and sort the entries by absolute path. |
-
-`Walker` implements `Iterator<Item = Result<Entry, Error>>`. It yields files only. Directory symlinks and file symlinks are skipped; a symlink supplied as the root is rejected.
-
-### `Error`
-
-`Error` is the non-exhaustive error enum returned by filesystem, archive, and decompression operations. It implements `std::error::Error` and `Display`.
-
-| Variant | Meaning |
-| --- | --- |
-| `Io(std::io::Error)` | A filesystem operation failed. |
-| `MissingContent` | Contents were not embedded (`read = false`). |
-| `NotADirectory(PathBuf)` | The runtime root is not a directory. |
-| `NotOnDisk` | Disk metadata was requested for a non-disk entry. |
-| `Decompress(&'static str)` | A ULZ1 payload is truncated, oversized, or inconsistent. |
-| `InvalidPath(String)` | A path is a symlink, escapes its root, or is not a regular file. |
-| `Limit(&'static str)` | A file-count, depth, or size limit was reached. |
-| `Archive(String)` | An archive is unsupported, corrupt, or contains an invalid member. |
-
-Because `Error` is marked `#[non_exhaustive]`, downstream exhaustive matches must include a wildcard arm.
-
-### Compression API
-
-The ULZ1 compression helpers are also re-exported from the crate root.
-
-| Item | Signature | Description |
-| --- | --- | --- |
-| `Level` | `enum Level { Fast, Balanced, Max }` | Selects the encoder's match-search effort. |
-| `MAX_UNCOMPRESSED` | `usize` constant | Maximum payload size accepted by the compression and decompression functions: 64 MiB. |
-| `compress` | `fn compress(input: &[u8]) -> Result<Vec<u8>, &'static str>` | Compress using `Level::Balanced`. |
-| `compress_with` | `fn compress_with(input: &[u8], level: Level) -> Result<Vec<u8>, &'static str>` | Compress using the selected level. |
-| `compress_many` | `fn compress_many(inputs: &[&[u8]], level: Level) -> Result<Vec<Vec<u8>>, &'static str>` | Compress multiple buffers, preserving input order; multiple buffers are processed across available worker threads. |
-| `decompress` | `fn decompress(input: &[u8]) -> Result<Vec<u8>, &'static str>` | Decode a ULZ1 payload, rejecting malformed data and payloads over the limit. |
-
-`compress = fast`, `compress = true` (balanced), and `compress = max` are the macro-level equivalents. `Entry::content()` handles decompression automatically for entries created by the macro or by `Entry::compressed`.
-
-### Archive API
-
-These archive helpers are re-exported from the crate root:
-
-| Item | Signature | Description |
-| --- | --- | --- |
-| `Node` | `struct Node { pub path: String, pub bytes: Vec<u8> }` | One regular file expanded from an archive. `path` is relative to the archive and uses `/`. |
-| `is_archive_name` | `fn is_archive_name(name: &str) -> bool` | Check for a supported archive filename extension. |
-| `is_archive_bytes` | `fn is_archive_bytes(bytes: &[u8]) -> bool` | Check the payload for a supported archive signature. |
-| `expand` | `fn expand(bytes: &[u8], hint: &str, archive_entry: bool) -> Result<Vec<Node>, String>` | Expand archive bytes into regular-file nodes, recursively expanding nested archives up to the nesting limit. |
-
-`hint` supplies the filename/extension used when identifying formats that cannot be distinguished from their content alone. `archive_entry` controls whether nested archive files are returned as nodes in addition to their members. The top-level archive is not included by `expand`.
+Call-site options take precedence over all shared configuration.
 
 ## Limits and safety behavior
 
-| Operation | Limit / behavior |
-| --- | --- |
-| `bind_dir!` traversal | 100,000 files; 64 directory levels; symlinks skipped. |
-| `bind_dir!` embedded contents | 64 MiB per file; 256 MiB total. |
-| Runtime `Statics` traversal | 100,000 files; 64 directory levels; symlinks skipped; root must be a real directory. |
-| `Entry::content()` disk read | 512 MiB per file; symlinks and non-regular files are refused. |
-| ULZ1 compression/decompression | 64 MiB uncompressed payload. |
-| Archive expansion | 64 MiB archive/member; 256 MiB total expanded bytes; 100,000 members; eight nested levels. |
+The crate applies explicit limits to directory traversal, disk reads, compression, and archive expansion. Defaults include:
 
-On Linux, disk reads open files with `O_NOFOLLOW` in addition to checking file metadata. Other platforms perform the metadata/symlink checks but do not use that Linux-specific open flag.
+| Operation | Default limit or behavior |
+| --- | --- |
+| Compile-time directory embedding | 100,000 files; 64 directory levels. |
+| Compile-time embedded input | 64 MiB per file; 256 MiB total. |
+| Runtime directory walking | 100,000 files; 64 directory levels. |
+| `Entry::content()` for disk files | 512 MiB per file by default; configurable with `with_max_read()` or `Statics::max_read()`. |
+| Compression/decompression | 64 MiB maximum uncompressed payload. |
+| Archive expansion | 64 MiB per archive and member; 256 MiB total expanded data; 100,000 members; eight nested levels by default. |
+| 7z decoder memory | 256 MiB by default. |
+| Remote reads | 512 MiB per object, 100,000 files, and 256 MiB total by default; 60-second timeout. |
+
+Limits can be tightened or relaxed through macro options, `Statics` configuration, `ufs::Limits` for archive operations, and the `Remote` builder methods. The archive nesting hard ceiling is 128 levels, even when unlimited nesting is requested.
+
+Runtime directory roots must be real directories. Symlinks are skipped by default, archive paths are validated, and non-regular archive members are not materialized. Disk reads reject symlinks and non-regular files. On Unix, the final file open uses `O_NOFOLLOW` where available.
+
+`Error` is marked `#[non_exhaustive]`; downstream `match` statements should include a wildcard arm so they remain compatible with future variants.
+
+## API documentation
+
+- [Crate documentation](https://docs.rs/ufs)
+- [Crates.io](https://crates.io/crates/ufs)
+- [Repository](https://github.com/p1mo/ufs)
 
 ## Development
 
-Clone the repository and run commands from its root. The checked-in `makefile` defines:
-
-```sh
-make test
-make example
-```
-
-These invoke:
+Run the workspace test suite and the basic example from the repository root:
 
 ```sh
 cargo test --workspace --all-targets
 cargo run --example basic
 ```
 
-The example demonstrates embedded assets, a runtime walk, static and owned buffers, and archive expansion. Integration tests are in `tests/embed.rs`; unit tests are alongside the implementation in `src/` and `ufs-macros/src/`.
-
 ## License
 
-The package metadata declares `MIT OR Apache-2.0`. The supplied source tree does not contain separate `LICENSE-MIT` or `LICENSE-APACHE` text files.
+`ufs` is licensed under either of the following, at your option:
+
+- [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+- [MIT License](https://opensource.org/license/mit/)
