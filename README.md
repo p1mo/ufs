@@ -6,6 +6,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/ufs?style=for-the-badge)](https://crates.io/crates/ufs)
 [![Documentation](https://img.shields.io/docsrs/ufs?style=for-the-badge)](https://docs.rs/ufs)
+[![Deps.rs Repository Dependencies](https://img.shields.io/deps-rs/repo/github/p1mo/ufs?style=for-the-badge)](https://deps.rs/crate/ufs/latest)
 [![License](https://img.shields.io/crates/l/ufs?style=for-the-badge)](https://crates.io/crates/ufs)
 
 </div>
